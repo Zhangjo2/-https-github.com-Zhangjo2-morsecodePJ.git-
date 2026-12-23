@@ -1,0 +1,237 @@
+//SENDER
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+
+// Button indexes:          Y   G   B   R
+const int buttonPins[4] = {16, 17, 18, 19};
+
+
+const int LEDp = 15;
+const unsigned long dotMs = 800;
+
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+
+// Index equals the decoded digit.
+const char* const morseNumbers[10] = {
+  "-----", // 0
+  ".----", // 1
+  "..---", // 2
+  "...--", // 3
+  "....-", // 4
+  ".....", // 5
+  "-....", // 6
+  "--...", // 7
+  "---..", // 8
+  "----."  // 9
+};
+
+
+String currentCode = "";
+String morseLine = "";
+String numberLine = "";
+String morseToSend = "";
+
+
+bool messageEnded = false;
+
+
+// Debounce state for each button.
+const unsigned long debounceMs = 30;
+int lastReading[4] = {HIGH, HIGH, HIGH, HIGH};
+int stableState[4] = {HIGH, HIGH, HIGH, HIGH};
+unsigned long lastChange[4] = {0, 0, 0, 0};
+
+
+void printLCDRow(int row, const String& text) {
+  // Show the latest 16 characters.
+  int start = 0;
+
+
+  if (text.length() > 16) {
+    start = text.length() - 16;
+  }
+
+
+  lcd.setCursor(0, row);
+
+
+  for (int col = 0; col < 16; col++) {
+    int index = start + col;
+
+
+    if (index < (int)text.length()) {
+      lcd.print(text[index]);
+    } else {
+      lcd.print(' ');
+    }
+  }
+}
+
+
+void updateLCD() {
+  printLCDRow(0, morseLine);
+  printLCDRow(1, numberLine);
+}
+
+
+char decodeDigit(const String& code) {
+  for (int digit = 0; digit < 10; digit++) {
+    if (code == morseNumbers[digit]) {
+      return '0' + digit;
+    }
+  }
+
+
+  return '?';
+}
+
+
+void finishDigit() {
+  if (currentCode.length() == 0) {
+    return;
+  }
+
+
+  numberLine += decodeDigit(currentCode);
+
+
+  // Keep all completed Morse groups for LED playback.
+  if (morseToSend.length() > 0) {
+    morseToSend += ' ';
+  }
+
+
+  morseToSend += currentCode;
+  currentCode = "";
+}
+
+
+void startNewMessage() {
+  currentCode = "";
+  morseLine = "";
+  numberLine = "";
+  morseToSend = "";
+  messageEnded = false;
+}
+
+
+void flash() {
+  for (unsigned int i = 0; i < morseToSend.length(); i++) {
+    char symbol = morseToSend[i];
+
+
+    if (symbol == '.' || symbol == '-') {
+      digitalWrite(LEDp, HIGH);
+
+
+      delay(symbol == '.' ? dotMs : 3 * dotMs);
+
+
+      digitalWrite(LEDp, LOW);
+      delay(dotMs);
+    } else if (symbol == ' ') {
+      // Previous symbol already added one unit:
+      // add two more for a three-unit digit gap.
+      delay(2 * dotMs);
+    }
+  }
+
+
+  digitalWrite(LEDp, LOW);
+}
+
+
+void handleButton(int button) {
+  if (button == 0 || button == 1) {
+    // Yellow or green starts a new message after SEND.
+    if (messageEnded) {
+      startNewMessage();
+    }
+
+
+    char symbol = (button == 0) ? '.' : '-';
+
+
+    currentCode += symbol;
+    morseLine += symbol;
+  } else if (button == 2) {
+    // Blue: decode the digit and clear the first row.
+    if (!messageEnded) {
+      finishDigit();
+      morseLine = "";
+    }
+  } else if (button == 3) {
+    // Red: finish and transmit the whole message.
+    if (!messageEnded) {
+      finishDigit();
+      messageEnded = true;
+      morseLine = "SEND";
+
+
+      // Update before the blocking playback starts.
+      updateLCD();
+
+
+      Serial.print("Finished number: ");
+      Serial.println(numberLine);
+
+
+      flash();
+    }
+  }
+
+
+  updateLCD();
+}
+
+
+void setup() {
+  Serial.begin(115200);
+
+
+  Wire.begin(33, 32); // SDA, SCL
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+
+  for (int i = 0; i < 4; i++) {
+    pinMode(buttonPins[i], INPUT_PULLUP);
+  }
+
+
+  pinMode(LEDp, OUTPUT);
+  digitalWrite(LEDp, LOW);
+
+
+  updateLCD();
+}
+
+
+void loop() {
+  for (int i = 0; i < 4; i++) {
+    // Read fresh time for each button because playback blocks.
+    unsigned long now = millis();
+    int reading = digitalRead(buttonPins[i]);
+
+
+    if (reading != lastReading[i]) {
+      lastReading[i] = reading;
+      lastChange[i] = now;
+    }
+
+
+    if (now - lastChange[i] >= debounceMs &&
+        reading != stableState[i]) {
+      stableState[i] = reading;
+
+
+      if (stableState[i] == LOW) {
+        handleButton(i);
+      }
+    }
+  }
+}
