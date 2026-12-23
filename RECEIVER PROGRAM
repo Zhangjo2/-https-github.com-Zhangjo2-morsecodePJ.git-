@@ -1,0 +1,214 @@
+//Receiver
+const int PHOTO_PIN = A5;
+const int LED_PIN = A6;
+
+
+// Set false if shining light makes your readings DECREASE.
+const bool LIGHT_INCREASES_READING = true;
+
+
+// Thresholds relative to the measured ambient light.
+// Separate ON/OFF thresholds reduce flickering near the threshold.
+const int LIGHT_ON_DELTA = 250;
+const int LIGHT_OFF_DELTA = 120;
+
+
+const unsigned long SILENCE_MS = 5000;
+const unsigned long REPEAT_GAP_MS = 7000;
+const unsigned long CALIBRATION_MS = 2000;
+
+
+// Ignore changes that do not remain stable for this long.
+const unsigned long STABLE_MS = 15;
+
+
+// Maximum number of recorded ON/OFF segments.
+const unsigned int MAX_SEGMENTS = 400;
+
+
+unsigned long durations[MAX_SEGMENTS];
+unsigned int segmentCount = 0;
+
+
+int ambientLight = 0;
+
+
+bool recording = false;
+bool lightOn = false;
+bool candidateLight = false;
+
+
+unsigned long candidateSince = 0;
+unsigned long segmentStarted = 0;
+
+
+int readLight() {
+  // Average a few readings to reduce noise.
+  unsigned long total = 0;
+
+
+  for (int i = 0; i < 8; i++) {
+    total += analogRead(PHOTO_PIN);
+  }
+
+
+  return total / 8;
+}
+
+
+int lightDifference(int reading) {
+  if (LIGHT_INCREASES_READING) {
+    return reading - ambientLight;
+  }
+
+
+  return ambientLight - reading;
+}
+
+
+void calibrateAmbient() {
+  Serial.println("Measuring ambient light. Keep sender OFF.");
+
+
+  unsigned long total = 0;
+  unsigned long samples = 0;
+  unsigned long start = millis();
+
+
+  while (millis() - start < CALIBRATION_MS) {
+    total += readLight();
+    samples++;
+    delay(5);
+  }
+
+
+  ambientLight = total / samples;
+
+
+  Serial.print("Average ambient reading: ");
+  Serial.println(ambientLight);
+
+
+  Serial.println("Ready. Waiting for sender light...");
+}
+
+
+bool appendSegment(unsigned long duration) {
+  if (segmentCount >= MAX_SEGMENTS) {
+    return false;
+  }
+
+
+  durations[segmentCount++] = duration;
+  return true;
+}
+
+
+void replayForever() {
+  Serial.print("Replaying ");
+  Serial.print(segmentCount);
+  Serial.println(" segments. Press RESET to record again.");
+
+
+  while (true) {
+    // The first recorded segment is always light ON.
+    for (unsigned int i = 0; i < segmentCount; i++) {
+      digitalWrite(LED_PIN, (i % 2 == 0) ? HIGH : LOW);
+      delay(durations[i] / 2);
+    }
+
+
+    digitalWrite(LED_PIN, LOW);
+    delay(REPEAT_GAP_MS);
+  }
+}
+
+
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+
+
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+
+  // Startup flash.
+  digitalWrite(LED_PIN, HIGH);
+  delay(250);
+  digitalWrite(LED_PIN, LOW);
+
+
+  // Let the photoresistor settle after the flash.
+  delay(1000);
+
+
+  calibrateAmbient();
+}
+
+
+void loop() {
+  int reading = readLight();
+  int difference = lightDifference(reading);
+  unsigned long now = millis();
+
+
+  // Hysteresis: use different thresholds to turn ON and OFF.
+  bool detectedLight = lightOn;
+
+
+  if (!lightOn && difference >= LIGHT_ON_DELTA) {
+    detectedLight = true;
+  } else if (lightOn && difference <= LIGHT_OFF_DELTA) {
+    detectedLight = false;
+  }
+
+
+  // Require a change to remain stable before accepting it.
+  if (detectedLight != candidateLight) {
+    candidateLight = detectedLight;
+    candidateSince = now;
+  }
+
+
+  if (candidateLight != lightOn &&
+      now - candidateSince >= STABLE_MS) {
+
+
+    // Use the beginning of the stable change as its timestamp.
+    unsigned long changeTime = candidateSince;
+
+
+    if (!recording && candidateLight) {
+      recording = true;
+      segmentStarted = changeTime;
+      Serial.println("Recording started.");
+    } else if (recording) {
+      if (!appendSegment(changeTime - segmentStarted)) {
+        Serial.println("Recording buffer full.");
+        replayForever();
+      }
+
+
+      segmentStarted = changeTime;
+    }
+
+
+    lightOn = candidateLight;
+  }
+
+
+  // Stop after five uninterrupted seconds without sender light.
+  // The trailing five-second silence is not added to the pattern.
+  if (recording && !lightOn &&
+      now - segmentStarted >= SILENCE_MS) {
+    Serial.println("Five seconds of silence. Recording finished.");
+    replayForever();
+  }
+
+
+  delay(2);
+}
+
+
+
